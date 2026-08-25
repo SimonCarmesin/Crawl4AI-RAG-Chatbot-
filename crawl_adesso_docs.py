@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import json
 import asyncio
@@ -11,12 +12,13 @@ from urllib.parse import urlparse
 from dotenv import load_dotenv
 
 from crawl4ai import AsyncWebCrawler, BrowserConfig, CrawlerRunConfig, CacheMode
+from crawl4ai.content_filter_strategy import PruningContentFilter
+from crawl4ai.markdown_generation_strategy import DefaultMarkdownGenerator
 from openai import AsyncOpenAI
 from supabase import create_client, Client
 
 load_dotenv()
 
-# Initialize OpenAI and Supabase clients
 openai_client = AsyncOpenAI(
     api_key=os.getenv("AI_HUB_API_KEY"),
     base_url=os.getenv("AI_HUB_BASE_URL")
@@ -26,6 +28,9 @@ supabase: Client = create_client(
     os.getenv("SUPABASE_URL"),
     os.getenv("SUPABASE_SERVICE_KEY")
 )
+
+# Semaphore zur Begrenzung zeitgleicher OpenAI-Requests (verhindert 429 Errors)
+openai_semaphore = asyncio.Semaphore(10)
 
 @dataclass
 class ProcessedChunk:
@@ -37,48 +42,60 @@ class ProcessedChunk:
     metadata: Dict[str, Any]
     embedding: List[float]
 
-def chunk_text(text: str, chunk_size: int = 5000) -> List[str]:
-    """Split text into chunks, respecting code blocks and paragraphs."""
+def chunk_text(text: str, chunk_size: int = 1500, overlap_sentences: int = 2) -> List[str]:
+    """Split text into chunks (~300-400 words per chunk).
+
+    Bricht bevorzugt an Codeblock- > Absatz- > Satz- > Wortgrenzen, jede Stufe
+    wird unabhängig geprüft (kein elif-Fallthrough-Bug mehr, bei dem eine
+    zu früh gefundene Absatzgrenze die Prüfung von Satz-/Wortgrenzen verhindert
+    hätte). Zusätzlich werden die letzten `overlap_sentences` Sätze eines
+    Chunks am Anfang des nächsten wiederholt, damit jeder Chunk sauber mit
+    einem Satzanfang beginnt und der Kontext an der Schnittstelle nicht verloren geht.
+    """
     chunks = []
     start = 0
     text_length = len(text)
+    min_pos = int(chunk_size * 0.3)
 
     while start < text_length:
-        # Calculate end position
-        end = start + chunk_size
+        end = min(start + chunk_size, text_length)
 
-        # If we're at the end of the text, just take what's left
+        if end < text_length:
+            window = text[start:end]
+
+            code_block = window.rfind('```')
+            para_break = window.rfind('\n\n')
+            sentence_break = window.rfind('. ')
+            space_break = window.rfind(' ')
+
+            if code_block != -1 and code_block > min_pos:
+                end = start + code_block
+            elif para_break != -1 and para_break > min_pos:
+                end = start + para_break
+            elif sentence_break != -1 and sentence_break > min_pos:
+                end = start + sentence_break + 1  # Punkt noch im Chunk behalten
+            elif space_break != -1 and space_break > min_pos:
+                end = start + space_break
+            # sonst: harter Schnitt bei chunk_size (kein brauchbarer Breakpoint gefunden)
+
+        chunk_str = text[start:end].strip()
+        if chunk_str:
+            chunks.append(chunk_str)
+
         if end >= text_length:
-            chunks.append(text[start:].strip())
             break
 
-        # Try to find a code block boundary first (```)
-        chunk = text[start:end]
-        code_block = chunk.rfind('```')
-        if code_block != -1 and code_block > chunk_size * 0.3:
-            end = start + code_block
+        # Overlap: start für den nächsten Chunk auf den Beginn der letzten
+        # `overlap_sentences` Sätze zurücksetzen, statt exakt bei `end` weiterzumachen.
+        next_start = end
+        sentence_ends = [m.end() for m in re.finditer(r'\.\s+', text[start:end])]
+        if len(sentence_ends) >= overlap_sentences:
+            back_offset = sentence_ends[-overlap_sentences]
+            candidate_start = start + back_offset
+            if candidate_start < next_start:
+                next_start = candidate_start
 
-        # If no code block, try to break at a paragraph
-        elif '\n\n' in chunk:
-            # Find the last paragraph break
-            last_break = chunk.rfind('\n\n')
-            if last_break > chunk_size * 0.3:  # Only break if we're past 30% of chunk_size
-                end = start + last_break
-
-        # If no paragraph break, try to break at a sentence
-        elif '. ' in chunk:
-            # Find the last sentence break
-            last_period = chunk.rfind('. ')
-            if last_period > chunk_size * 0.3:  # Only break if we're past 30% of chunk_size
-                end = start + last_period + 1
-
-        # Extract chunk and clean it up
-        chunk = text[start:end].strip()
-        if chunk:
-            chunks.append(chunk)
-
-        # Move start position for next chunk
-        start = max(start + 1, end)
+        start = max(start + 1, next_start)
 
     return chunks
 
@@ -86,46 +103,46 @@ async def get_title_and_summary(chunk: str, url: str) -> Dict[str, str]:
     """Extract title and summary using gpt-4.1-nano."""
     system_prompt = """You are an AI that extracts titles and summaries from documentation chunks.
     Return a JSON object with 'title' and 'summary' keys.
-    For the title: If this seems like the start of a document, extract its title. If it's a middle chunk, derive a descriptive title.
-    For the summary: Create a concise summary of the main points in this chunk.
-    Keep both title and summary concise but informative."""
+    For the title: Extract or derive a descriptive title.
+    For the summary: Create a concise summary of the main points in this chunk."""
     
-    try:
-        response = await openai_client.chat.completions.create(
-            model="gpt-4.1-nano",
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": f"URL: {url}\n\nContent:\n{chunk[:1000]}..."}
-            ],
-            response_format={ "type": "json_object" }
-        )
-        return json.loads(response.choices[0].message.content)
-    except Exception as e:
-        print(f"Error getting title and summary: {e}")
-        return {"title": "Error processing title", "summary": "Error processing summary"}
+    async with openai_semaphore:
+        try:
+            response = await openai_client.chat.completions.create(
+                model="gpt-4.1-nano",
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": f"URL: {url}\n\nContent:\n{chunk[:1000]}..."}
+                ],
+                response_format={ "type": "json_object" }
+            )
+            return json.loads(response.choices[0].message.content)
+        except Exception as e:
+            print(f"Error getting title and summary: {e}")
+            return {"title": "adesso Information", "summary": "Keine Zusammenfassung verfügbar."}
     
 async def get_embedding(text: str) -> List[float]:
     """Get embedding vector using text-embedding-3-large reduced to 1536 dimensions."""
-    try:
-        response = await openai_client.embeddings.create(
-            model="text-embedding-3-large",
-            input=text,
-            dimensions=1536  # <-- Hier reduzieren wir die Dimensionen nativ
-        )
-        return response.data[0].embedding
-    except Exception as e:
-        print(f"Error getting embedding: {e}")
-        return [0] * 1536  # Fallback ebenfalls 1536
+    async with openai_semaphore:
+        try:
+            response = await openai_client.embeddings.create(
+                model="text-embedding-3-large",
+                input=text,
+                dimensions=1536
+            )
+            return response.data[0].embedding
+        except Exception as e:
+            print(f"Error getting embedding: {e}")
+            return [0] * 1536
 
 async def process_chunk(chunk: str, chunk_number: int, url: str) -> ProcessedChunk:
     """Process a single chunk of text."""
-    # Get title and summary
     extracted = await get_title_and_summary(chunk, url)
     
-    # Get embedding
-    embedding = await get_embedding(chunk)
+    # KERN-OPTIMIERUNG: Das Embedding muss Titel, Summary UND Content beinhalten!
+    text_to_embed = f"Titel: {extracted['title']}\nZusammenfassung: {extracted['summary']}\nInhalt: {chunk}"
+    embedding = await get_embedding(text_to_embed)
     
-    # Create metadata
     metadata = {
         "source": "adesso_website",
         "chunk_size": len(chunk),
@@ -138,7 +155,7 @@ async def process_chunk(chunk: str, chunk_number: int, url: str) -> ProcessedChu
         chunk_number=chunk_number,
         title=extracted['title'],
         summary=extracted['summary'],
-        content=chunk,  # Store the original chunk content
+        content=chunk,
         metadata=metadata,
         embedding=embedding
     )
@@ -157,7 +174,6 @@ async def insert_chunk(chunk: ProcessedChunk):
         }
         
         result = supabase.table("site_pages").insert(data).execute()
-        print(f"Inserted chunk {chunk.chunk_number} for {chunk.url}")
         return result
     except Exception as e:
         print(f"Error inserting chunk: {e}")
@@ -165,31 +181,36 @@ async def insert_chunk(chunk: ProcessedChunk):
 
 async def process_and_store_document(url: str, markdown: str):
     """Process a document and store its chunks in parallel."""
-    # Split into chunks
     chunks = chunk_text(markdown)
-    
-    # Process chunks in parallel
-    tasks = [
-        process_chunk(chunk, i, url) 
-        for i, chunk in enumerate(chunks)
-    ]
+    if not chunks:
+        return
+        
+    tasks = [process_chunk(chunk, i, url) for i, chunk in enumerate(chunks)]
     processed_chunks = await asyncio.gather(*tasks)
     
-    # Store chunks in parallel
-    insert_tasks = [
-        insert_chunk(chunk) 
-        for chunk in processed_chunks
-    ]
+    insert_tasks = [insert_chunk(chunk) for chunk in processed_chunks]
     await asyncio.gather(*insert_tasks)
+    print(f"Erfolgreich {len(processed_chunks)} Chunks gespeichert für: {url}")
 
-async def crawl_parallel(urls: List[str], max_concurrent: int = 5):
-    """Crawl multiple URLs in parallel with a concurrency limit."""
+async def crawl_parallel(urls: List[str], max_concurrent: int = 3):
+    """Crawl multiple URLs in parallel with HTML filtering."""
     browser_config = BrowserConfig(
         headless=True,
         verbose=False,
         extra_args=["--disable-gpu", "--disable-dev-shm-usage", "--no-sandbox"],
     )
-    crawl_config = CrawlerRunConfig(cache_mode=CacheMode.BYPASS)
+    
+    # HTML FILTER: Navigationsleisten, Header, Footer & Skripte filtern
+    prunner = PruningContentFilter(threshold=0.45, threshold_type="dynamic", min_word_threshold=5)
+    md_generator = DefaultMarkdownGenerator(content_filter=prunner)
+
+    crawl_config = CrawlerRunConfig(
+        cache_mode=CacheMode.BYPASS,
+        markdown_generator=md_generator,
+        excluded_tags=['nav', 'footer', 'header', 'script', 'style', 'aside'],
+        # Falls das Mega-Menü von adesso.de nicht sauber in <nav> liegt, hier
+        # zusätzlich auf den Hauptinhalt scopen, z.B. css_selector="main"
+    )
 
     crawler = AsyncWebCrawler(config=browser_config)
     await crawler.start()
@@ -205,10 +226,17 @@ async def crawl_parallel(urls: List[str], max_concurrent: int = 5):
                     session_id="session1"
                 )
                 if result.success:
-                    print(f"Successfully crawled: {url}")
-                    # Zugriff auf die aktuelle Crawl4AI Markdown-Eigenschaft
-                    raw_md = result.markdown.raw_markdown if result.markdown else ""
-                    await process_and_store_document(url, raw_md)
+                    # WICHTIG: fit_markdown (durch PruningContentFilter bereinigt)
+                    # hat Priorität. raw_markdown ist der ungefilterte Export
+                    # inkl. Nav/Footer/Mega-Menu-Links und dient nur als Fallback,
+                    # falls die Filterung mal nichts liefert.
+                    fit_md = getattr(result.markdown, 'fit_markdown', "") if result.markdown else ""
+                    if fit_md:
+                        clean_md = fit_md
+                    else:
+                        clean_md = result.markdown.raw_markdown if result.markdown else ""
+                    
+                    await process_and_store_document(url, clean_md)
                 else:
                     print(f"Failed: {url} - Error: {result.error_message}")
         
@@ -223,7 +251,6 @@ def get_adesso_docs_urls() -> List[str]:
         response = requests.get(sitemap_url)
         response.raise_for_status()
         
-        # Parse the XML
         root = ElementTree.fromstring(response.content)
         
         # Extract all URLs from the sitemap
@@ -236,7 +263,6 @@ def get_adesso_docs_urls() -> List[str]:
         return []
 
 async def main():
-    # Get URLs from Adesso docs
     urls = get_adesso_docs_urls()
     if not urls:
         print("No URLs found to crawl")
@@ -244,10 +270,8 @@ async def main():
     
     print(f"Found {len(urls)} URLs to crawl")
 
-    
-    # --- TEST-MODUS (Empfohlen für den ersten Lauf) ---
-    # Limitiert die Ausführung auf die ersten 5 URLs zum Testen:
-    test_urls = urls[:5]
+    # Testlauf mit den ersten 150 URLs
+    test_urls = urls[:150]
     print(f"Starte Test-Lauf mit {len(test_urls)} URLs...")
 
     await crawl_parallel(test_urls)

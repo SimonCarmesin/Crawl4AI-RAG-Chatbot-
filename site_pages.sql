@@ -1,73 +1,86 @@
--- Tabelle löschen, falls sie schon existiert (Achtung: löscht bisherige Testdaten!)
-drop table if exists site_pages cascade;
-drop function if exists match_site_pages;
+DROP TABLE IF EXISTS site_pages CASCADE;
+DROP FUNCTION IF EXISTS match_site_pages CASCADE;
+DROP FUNCTION IF EXISTS match_site_pages_hybrid CASCADE;
 
--- Enable the pgvector extension
-create extension if not exists vector;
+CREATE EXTENSION IF NOT EXISTS vector;
 
--- Create the documentation chunks table (3072 Dimensionen für text-embedding-3-large)
-create table site_pages (
-    id bigserial primary key,
-    url varchar not null,
-    chunk_number integer not null,
-    title varchar not null,
-    summary varchar not null,
-    content text not null,
-    metadata jsonb not null default '{}'::jsonb,
-    embedding vector(3072),  -- Angepasst auf 3072 Dimensionen
-    created_at timestamp with time zone default timezone('utc'::text, now()) not null,
+CREATE TABLE site_pages (
+    id BIGSERIAL PRIMARY KEY,
+    url VARCHAR NOT NULL,
+    chunk_number INTEGER NOT NULL,
+    title VARCHAR NOT NULL,
+    summary VARCHAR NOT NULL,
+    content TEXT NOT NULL,
+    metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+    embedding VECTOR(1536),
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT timezone('utc'::text, now()) NOT NULL,
     
-    unique(url, chunk_number)
+    UNIQUE(url, chunk_number)
 );
 
--- Index für Vektorsuche erstellen (HNSW ist moderner & performanter als IVFFlat für große Vektoren)
-create index idx_site_pages_embedding on site_pages using hnsw (embedding vector_cosine_ops);
+-- HNSW-Index für schnelle Vektorsuche
+CREATE INDEX idx_site_pages_embedding ON site_pages USING hnsw (embedding vector_cosine_ops);
+CREATE INDEX idx_site_pages_metadata ON site_pages USING gin (metadata);
 
--- Index auf Metadata für Filtermöglichkeiten
-create index idx_site_pages_metadata on site_pages using gin (metadata);
+-- Volltext-Index für Keyword-Suche auf Titel, Summary und Content
+CREATE INDEX idx_site_pages_fts ON site_pages USING gin (
+  to_tsvector('german', coalesce(title, '') || ' ' || coalesce(summary, '') || ' ' || content)
+);
 
--- Such-Funktion für Supabase anpassen (auch hier vector(3072))
-create function match_site_pages (
-  query_embedding vector(3072),
-  match_count int default 10,
-  filter jsonb DEFAULT '{}'::jsonb
-) returns table (
-  id bigint,
-  url varchar,
-  chunk_number integer,
-  title varchar,
-  summary varchar,
-  content text,
-  metadata jsonb,
-  similarity float
+-- Hybrid Search Funktion (Vector + BM25 mit Reciprocal Rank Fusion)
+CREATE OR REPLACE FUNCTION match_site_pages_hybrid(
+  query_text TEXT,
+  query_embedding VECTOR(1536),
+  match_count INT DEFAULT 20,
+  rrf_k INT DEFAULT 60
 )
-language plpgsql
-as $$
-#variable_conflict use_column
-begin
-  return query
-  select
-    id,
-    url,
-    chunk_number,
-    title,
-    summary,
-    content,
-    metadata,
-    1 - (site_pages.embedding <=> query_embedding) as similarity
-  from site_pages
-  where metadata @> filter
-  order by site_pages.embedding <=> query_embedding
-  limit match_count;
-end;
+RETURNS TABLE (
+  id BIGINT,
+  url VARCHAR,
+  chunk_number INTEGER,
+  title VARCHAR,
+  summary VARCHAR,
+  content TEXT,
+  score FLOAT
+)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  RETURN QUERY
+  WITH vector_matches AS (
+    SELECT 
+      site_pages.id,
+      ROW_NUMBER() OVER (ORDER BY site_pages.embedding <=> query_embedding) AS rank
+    FROM site_pages
+    ORDER BY site_pages.embedding <=> query_embedding
+    LIMIT match_count * 2
+  ),
+  text_matches AS (
+    SELECT 
+      site_pages.id,
+      ROW_NUMBER() OVER (
+        ORDER BY ts_rank_cd(
+          to_tsvector('german', coalesce(site_pages.title, '') || ' ' || coalesce(site_pages.summary, '') || ' ' || site_pages.content), 
+          plainto_tsquery('german', query_text)
+        ) DESC
+      ) AS rank
+    FROM site_pages
+    WHERE to_tsvector('german', coalesce(site_pages.title, '') || ' ' || coalesce(site_pages.summary, '') || ' ' || site_pages.content) @@ plainto_tsquery('german', query_text)
+    LIMIT match_count * 2
+  )
+  SELECT
+    p.id,
+    p.url,
+    p.chunk_number,
+    p.title,
+    p.summary,
+    p.content,
+    (COALESCE(1.0 / (rrf_k + v.rank), 0.0) + COALESCE(1.0 / (rrf_k + t.rank), 0.0))::FLOAT AS score
+  FROM site_pages p
+  LEFT JOIN vector_matches v ON p.id = v.id
+  LEFT JOIN text_matches t ON p.id = t.id
+  WHERE v.id IS NOT NULL OR t.id IS NOT NULL
+  ORDER BY score DESC
+  LIMIT match_count;
+END;
 $$;
-
--- Row Level Security (RLS) aktivieren
-alter table site_pages enable row level security;
-
--- Lesezugriff für alle erlauben
-create policy "Allow public read access"
-  on site_pages
-  for select
-  to public
-  using (true);

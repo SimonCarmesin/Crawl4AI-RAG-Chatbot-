@@ -10,6 +10,8 @@ import asyncio
 # Langfuse v3 Import
 from langfuse import observe
 
+from flashrank import Ranker, RerankRequest
+
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai import OpenAIProvider
@@ -24,6 +26,9 @@ ai_hub_provider = OpenAIProvider(
 
 llm_model_name = os.getenv('LLM_MODEL', 'gpt-4o-mini')
 model = OpenAIChatModel(llm_model_name, provider=ai_hub_provider)
+
+# Leichtgewichtiger Reranker (wird einmalig beim Start instanziiert)
+ranker = Ranker()
 
 @dataclass
 class PydanticAIDeps:
@@ -65,27 +70,42 @@ async def get_embedding(text: str, openai_client: AsyncOpenAI) -> List[float]:
 @pydantic_ai_expert.tool
 @observe(name="tool_retrieve_relevant_documentation")
 async def retrieve_relevant_documentation(ctx: RunContext[PydanticAIDeps], user_query: str) -> str:
-    """Retrieve relevant adesso documentation chunks based on the query with RAG."""
+    """Retrieve highly relevant adesso documentation chunks using Hybrid Search and Re-Ranking."""
     try:
+        # 1. Embedding für die Vektorsuche erstellen
         query_embedding = await get_embedding(user_query, ctx.deps.openai_client)
         
+        # 2. Hybrid-Suche über Supabase ausführen (Kombiniert Vektor & Keyword)
         result = ctx.deps.supabase.rpc(
-            'match_site_pages',
+            'match_site_pages_hybrid',
             {
+                'query_text': user_query,
                 'query_embedding': query_embedding,
-                'match_count': 5,
-                'filter': {}
+                'match_count': 15  # Hole 15 Kandidaten für den Reranker
             }
         ).execute()
         
         if not result.data:
             return "Keine relevanten adesso-Informationen gefunden."
             
-        formatted_chunks = [
-            f"# {doc.get('title', 'Titel')}\n\n{doc.get('content', '')}"
+        # 3. Datenstruktur für Flashrank aufbereiten
+        passages = [
+            {
+                "id": doc.get("id"),
+                "text": f"# {doc.get('title', 'Titel')}\nZusammenfassung: {doc.get('summary', '')}\n\n{doc.get('content', '')}",
+                "meta": doc
+            }
             for doc in result.data
         ]
-        return "\n\n---\n\n".join(formatted_chunks)
+
+        # 4. Re-Ranking auf den Top-15 Kandidaten durchführen
+        rerank_request = RerankRequest(query=user_query, passages=passages)
+        reranked_results = ranker.rerank(rerank_request)
+
+        # 5. Die besten 5 re-rankten Chunks für den Kontext auswählen
+        top_chunks = [item["text"] for item in reranked_results[:5]]
+        
+        return "\n\n---\n\n".join(top_chunks)
         
     except Exception as e:
         print(f"Error retrieving documentation: {e}")
